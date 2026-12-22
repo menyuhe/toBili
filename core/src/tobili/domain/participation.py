@@ -47,6 +47,38 @@ def required_interactions(text: str, kind: CampaignKind) -> tuple[bool, bool, bo
     return share, comment, like
 
 
+def share_can_omit_comment(text: str) -> bool:
+    """An official interaction draw can be labelled SHARE even with unknown rules."""
+    body = re.sub(r"[^\S\n]", "", text)
+    # Ignore an explicit exemption, but still check for other requirements.
+    body, exemptions = re.subn(
+        r"(?:无需|无须|不需要?|不用|不必|不要求|不强制|请勿)(?:额外|另外|再)?(?:评论(?!区)|留言|回复)"
+        r"|(?:评论|留言|回复)(?:可选|自愿|非必须|非必需|不强制)(?=$|[，,。！!；;\n])",
+        "",
+        body,
+    )
+    if not exemptions and not re.search(r"转发|转抽", body):
+        return False
+    if re.search(
+        r"(?:规则|要求|条件|参与方式|详情).{0,8}(?:见|看|如|在)(?:下|配)?(?:图|置顶)"
+        r"|(?:按|见)(?:照)?(?:下图|图中|图片|置顶)(?:规则|要求|条件|参与)"
+        r"|(?:不需要?|无需|无须|不用|不必|禁止|请勿|不)转发",
+        body,
+    ):
+        return False
+    # A standalone invitation to chat is different from drawing a winner from replies.
+    for sentence in re.split(r"[。！!？?；;\n]", body):
+        if re.fullmatch(
+            r"(?:欢迎(?:大家)?|来)(?:来|在)?评论区(?:说说|聊聊|畅聊)[吧呀哦~～]*", sentence
+        ):
+            continue
+        if re.search(
+            r"评论|(?<!测)评(?!测)|留言|回复|口令|跟帖|回帖|写下|留下|回答|说出", sentence
+        ):
+            return False
+    return True
+
+
 def manual_requirement(text: str, comment_type: int) -> str:
     if "充电抽奖" in text and "转发抽奖" in text:
         return "正文含充电和转发两组抽奖，需手动确认参与范围"

@@ -18,7 +18,7 @@ from ..domain.campaign import Campaign, CampaignKind
 from ..domain.enrollment import IllegalTransition, Stage
 from ..domain.errors import Fault, RemoteError
 from ..domain.extract import confidence_of, deadline_from, kind_from, reward_from
-from ..domain.participation import manual_requirement, required_interactions
+from ..domain.participation import manual_requirement, required_interactions, share_can_omit_comment
 from ..ports.bili import Gateway
 from ..ports.collab import Clock, Composer
 from ..ports.repo import CampaignRepo, EnrollmentRepo
@@ -390,7 +390,10 @@ class Enroll:
             CampaignKind.COMMENT,
         )
         if ordinary:
-            share = comment = like = True
+            share = like = True
+            comment = campaign.kind is CampaignKind.COMMENT or not share_can_omit_comment(
+                detail.text
+            )
         draft = self._draft(campaign, detail) if draft_text and (share or comment) else ""
         plan: list[tuple[str, Action]] = []
 

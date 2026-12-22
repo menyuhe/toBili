@@ -8,6 +8,7 @@ from tobili.adapters.bili.writer import BiliWriter
 from tobili.domain.action import Action
 from tobili.domain.action import ActionKind as A
 from tobili.domain.campaign import CampaignKind as K
+from tobili.domain.draw import DrawFacts
 from tobili.domain.enrollment import Stage
 from tobili.domain.extract import kind_from
 from tobili.domain.probe import ProbeState as P
@@ -48,7 +49,7 @@ def standard(repos, gateway, clock):
 
 
 def test_normal_flow_has_all_five_actions_and_six_progress_steps(repos, gateway, clock, account_id):
-    gateway.detail_text = "转发抽奖：送一个鼠标"
+    gateway.detail_text = "转发抽奖：关注、评论、转发，送一个鼠标"
     usecase = standard(repos, gateway, clock)
     events = []
     usecase._events = SimpleNamespace(
@@ -59,6 +60,78 @@ def test_normal_flow_has_all_five_actions_and_six_progress_steps(repos, gateway,
     assert [a.kind for a in gateway.writes] == [A.LIKE, A.FOLLOW, A.FAVORITE, A.SHARE, A.COMMENT]
     steps = [p["message"] for topic, p in events if topic == "participation.step"]
     assert len(steps) == 6 and "5/6 核对本人转发" in steps[4]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "转发抽奖：送一个鼠标",
+        "关注并转发本动态即可参与抽奖",
+        "关注转发，无需评论，抽一位",
+        "转发抽奖，评论可选",
+        "互动抽奖。来评论区说说吧！关注并转发本动态即可参与",
+    ],
+)
+def test_repost_without_comment_never_checks_or_posts_one(
+    repos, gateway, clock, account_id, text, dry_run
+):
+    gateway.detail_text = text
+    result = standard(repos, gateway, clock).run(account_id, "123456", dry_run=dry_run)
+    expected = [A.LIKE, A.FOLLOW, A.FAVORITE, A.SHARE]
+    assert result.stage is (Stage.PLANNED if dry_run else Stage.SETTLED)
+    assert [kind for kind, _ in gateway.probes] == expected
+    assert [a.kind for a in gateway.writes] == ([] if dry_run else expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "互动抽奖，送鼠标",
+        "转发抽奖，具体参与规则见图",
+        "转发本动态并在评论区留言",
+        "转发抽奖，回复口令「我来了」",
+        "转发抽奖，转评赞参与",
+        "转发本动态，转 + 评才算有效",
+        "本次转发抽奖，无需评论，但请留言说出你的答案",
+        "转发抽奖，来评论区说说吧，抽三位",
+        "转发抽奖，点赞/评论/转发",
+        "转发抽奖，在评论区抽取三位",
+        "转发抽奖，写下你的愿望",
+    ],
+)
+def test_official_share_keeps_required_or_unclear_comment_checks(
+    repos, gateway, clock, account_id, text
+):
+    gateway.detail_text = text
+    gateway.participation_draw = lambda dyn_id, known: DrawFacts(dyn_id, 1, state="active")
+    gateway.did = lambda kind, **kw: P.UNKNOWN if kind is A.COMMENT else P.PRESENT
+    result = standard(repos, gateway, clock).run(account_id, "123456")
+    assert result.stage is Stage.BLOCKED
+    assert result.steps[-1][1].outcome is Outcome.SKIPPED_UNKNOWN
+    assert not gateway.writes
+
+
+def test_old_incomplete_comment_check_can_clear_without_reposting(
+    repos, gateway, clock, account_id
+):
+    usecase = standard(repos, gateway, clock)
+    gateway.detail_text = "转发本动态并评论参与抽奖"
+    gateway.did = lambda kind, **kw: P.UNKNOWN if kind is A.COMMENT else P.ABSENT
+    assert usecase.run(account_id, "123456").stage is Stage.BLOCKED
+    assert [a.kind for a in gateway.writes] == [A.LIKE, A.FOLLOW, A.FAVORITE, A.SHARE]
+    gateway.writes.clear()
+
+    gateway.detail_text = "转发本动态参与抽奖，无需评论"
+
+    def recheck(kind, **kw):
+        assert kind is A.FOLLOW  # Only the follow relationship needs a fresh read.
+        return P.PRESENT
+
+    gateway.did = recheck
+    assert usecase.recheck(account_id, "123456").stage is Stage.PLANNED
+    assert usecase.run(account_id, "123456").stage is Stage.SETTLED
+    assert not gateway.writes
 
 
 def test_follow_not_confirmed_stops_before_repost(repos, gateway, clock, account_id):
@@ -75,7 +148,7 @@ def test_follow_not_confirmed_stops_before_repost(repos, gateway, clock, account
 
 
 def test_no_favorite_entry_does_not_stop_required_actions(repos, gateway, clock, account_id):
-    gateway.detail_text = "转发抽奖送一个鼠标"
+    gateway.detail_text = "转发并评论抽奖送一个鼠标"
     gateway.did = lambda action, **kw: P.UNKNOWN if action is A.FAVORITE else P.ABSENT
     result = standard(repos, gateway, clock).run(account_id, "123456")
     assert result.stage is Stage.SETTLED

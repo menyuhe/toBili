@@ -1,12 +1,12 @@
 """三态探测。
 
 这个文件是整个项目里最需要小心的地方。每一次返回 `ABSENT` 都意味着下游会真的
-发出一个写请求；所以只有三种情况允许返回 `ABSENT`：
+发出一个写请求；所以下列情况才允许返回 `ABSENT`：
 
 - 关系接口明确说 `attribute` 为 0 或 4（没有关注对方）
 - 动态详情明确说 `liked == false`
 - 翻自己的动态流时，**已经翻到了比活动更早的动态**，仍然没看到转发
-- 评论总数不超过一页，且这一页里没有我
+- 同一轮从首页查到末页，已核对全部不同评论，且没有本人评论
 
 其余一律 `UNKNOWN`。宁可少做一次，也不重复做一次。
 """
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from ...domain.action import ActionKind
@@ -21,11 +22,29 @@ from ...domain.errors import Fault, MissingCredential, RemoteError
 from ...domain.probe import ProbeState
 from . import codes, endpoints
 from .http import Wire
-from .parser import epoch_of, like_status, reply_mid_list
+from .parser import epoch_of, like_status
 from .reader import DynamicReader, _next_cursor
 
-_MAX_FEED_PAGES = 3
+_COMMENT_PAGES = 3
+_FULL_SCAN_LIMIT = 200
+_FULL_SCAN_PAGES = 12
 _FEED_PAGE_SIZE = 20
+_MAX_COMMENT_PAGES = 100
+_MAX_COMMENT_SEARCHES = 200
+
+
+def _comment_id(value: object) -> str:
+    text = str(value)
+    return text.lstrip("0") if text.isascii() and text.isdecimal() else ""
+
+
+@dataclass
+class _CommentSearch:
+    """Saved pages are only useful for locating a positive match."""
+
+    cursor: int | str = 0
+    visited: set[int | str] = field(default_factory=set)
+    ids: set[str] = field(default_factory=set)
 
 
 class BiliProber:
@@ -37,7 +56,7 @@ class BiliProber:
         from .history_probe import ShareHistory
 
         self._shares = ShareHistory()
-        self._comments = {}
+        self._comments: dict[tuple[str, str, int], _CommentSearch] = {}
 
     def whoami(self) -> str:
         if not self._uid:
@@ -137,18 +156,18 @@ class BiliProber:
 
     # ---- 评论 ----
     def _commented(self, dyn_id: str, payload: Mapping[str, str]) -> ProbeState:
-        uid = self.whoami()
+        uid = _comment_id(self.whoami())
         if not uid:
             return ProbeState.UNKNOWN
         rid = payload.get("rid") or dyn_id
         comment_type = int(payload.get("comment_type") or 17)
-        key = (rid, comment_type)
-        cursor, visited, rows, fresh_rows = 0, set(), {}, {}
-        signature = None
-        for page in range(3):
-            if cursor in visited:
-                break
-            visited.add(cursor)
+        key = (uid, rid, comment_type)
+        previous = self._comments.pop(key, None)
+        search = _CommentSearch()
+        budget = _COMMENT_PAGES
+        cursor = 0
+        total = None
+        for page in range(_FULL_SCAN_PAGES):
             answer = self._reader._reply_page(
                 rid=rid,
                 comment_type=comment_type,
@@ -159,52 +178,91 @@ class BiliProber:
                 strict=True,
                 mode=2,
             )
-            if answer is None:
-                self.last_reason = "签名评论查询未成功，无法确认本人评论，请稍后核对"
-                return ProbeState.UNKNOWN
-            mids = reply_mid_list(answer)
-            if uid in mids:
+            data = answer.get("data") if isinstance(answer, Mapping) else None
+            if not isinstance(data, Mapping):
+                return self._review_comment("签名评论查询未成功")
+            count = _reply_total(answer)
+            pagination = data.get("cursor", {})
+            if not isinstance(pagination, dict):
+                return self._review_comment("评论分页信息异常")
+            replies = data.get("replies")
+            if (
+                "replies" in data
+                and replies is None
+                and count == 0
+                and pagination.get("is_end") is True
+            ):
+                replies = []
+            if not isinstance(replies, list):
+                return self._review_comment("评论列表缺失")
+            # A pinned match is sufficient to stop; pins never inflate coverage.
+            upper = data.get("upper")
+            pinned = data.get("top_replies")
+            pins = list(pinned) if isinstance(pinned, list) else []
+            if isinstance(upper, Mapping):
+                pins.append(upper.get("top"))
+            if any(
+                isinstance(r, Mapping) and _comment_id(r.get("mid")) == uid for r in replies + pins
+            ):
                 return ProbeState.PRESENT
-            total = _reply_total(answer)
-            if page == 0 and total is not None and total <= len(mids) and all(mids):
-                return ProbeState.ABSENT
-            data = answer.get("data") or {}
-            replies = data.get("replies") or []
-            current = {
-                str(r.get("rpid") or r.get("rpid_str")): str(r.get("mid") or "")
-                for r in replies
-                if isinstance(r, Mapping) and (r.get("rpid") or r.get("rpid_str"))
-            }
-            page_cursor = data.get("cursor") or {}
+            if count is None:
+                return self._review_comment("评论总数不明确")
             if page == 0:
-                signature = (total, tuple(current.items()))
-                cached = self._comments.get(key)
-                if cached and cached["signature"] == signature:
-                    rows.update(cached["rows"])
-                    cursor = cached["cursor"]
-                else:
-                    cursor = _next_cursor(page_cursor)
-            else:
-                cursor = _next_cursor(page_cursor)
-            rows.update(current)
-            fresh_rows.update(current)
-            # Cached hot-comment pages can be reordered by the platform. They help
-            # find an existing comment, never prove absence across separate calls.
-            if total is not None and total <= len(fresh_rows) and all(fresh_rows.values()):
-                return ProbeState.ABSENT
-            if cursor is None or isinstance(cursor, bool) or cursor in visited:
+                total = count
+                # Extend the window only if a fresh scan can reasonably finish.
+                if previous:
+                    search = previous
+                elif len(replies) >= _FEED_PAGE_SIZE // 2 and total <= _FULL_SCAN_LIMIT:
+                    budget = _FULL_SCAN_PAGES
+            elif count != total:
+                return self._review_comment("核查期间评论总数发生变化")
+
+            current = {
+                str(r.get("rpid_str") or r.get("rpid")).lstrip("0")
+                for r in replies
+                if isinstance(r, Mapping)
+                and (r.get("rpid_str") or r.get("rpid"))
+                and _comment_id(r.get("mid"))
+            }
+            if len(current) != len(replies):
+                return self._review_comment(f"共 {total} 条评论，编号重复或作者信息不完整")
+            if page and not current.difference(search.ids):
+                return self._review_comment("评论翻页没有新记录")
+            search.visited.add(cursor)
+            search.ids.update(current)
+            seen = len(search.ids)
+            progress = f"已核对 {seen}/{total} 条评论"
+            following = _next_cursor(pagination)
+            if following is None:
+                ended = pagination.get("is_end") is True or not any(
+                    name in pagination for name in ("is_end", "next", "pagination_reply")
+                )
+                if (
+                    previous is None
+                    and ended
+                    and seen == total
+                    and all(_comment_id(i) for i in search.ids)
+                ):
+                    return ProbeState.ABSENT
+                return self._review_comment(f"{progress}，单轮核查不完整")
+            if seen >= total or not current:
+                return self._review_comment(f"{progress}，分页与总数不一致")
+            cursor = search.cursor if page == 0 and previous else following
+            if cursor in search.visited or len(search.visited) >= _MAX_COMMENT_PAGES:
+                return self._review_comment(f"{progress}，无法继续翻页")
+            if page + 1 >= budget:
                 break
-            if len(self._comments) >= 200 and key not in self._comments:
-                self._comments.pop(next(iter(self._comments)))
-            self._comments[key] = dict(signature=signature, rows=rows.copy(), cursor=cursor)
-            if len(rows) >= 10000:
-                self._comments.pop(key, None)
-                break
-        self.last_reason = (
-            f"评论历史核查中：已查 {max(len(rows), len(mids))} 条，评论区共 {total} 条，无法确认本人是否评论过"
-            if total is not None
-            else "评论接口未提供完整数量，无法确认本人是否评论过"
-        )
+
+        if len(self._comments) >= _MAX_COMMENT_SEARCHES:
+            self._comments.pop(next(iter(self._comments)))
+        search.cursor = cursor
+        self._comments[key] = search
+        self.last_reason = f"评论历史核查中：{progress}，下轮继续查找本人评论"
+        return ProbeState.UNKNOWN
+
+    def _review_comment(self, reason: str) -> ProbeState:
+        # Terminal reviews must not trigger the queue's automatic history recheck.
+        self.last_reason = f"{reason}，未发送评论，请到原动态人工核对"
         return ProbeState.UNKNOWN
 
     # ---- 预约 ----
@@ -267,17 +325,14 @@ def _reply_total(payload: Mapping[str, Any]) -> int | None:
     data = payload.get("data")
     if not isinstance(data, Mapping):
         return None
-    page = data.get("page") or data.get("cursor")
-    if not isinstance(page, Mapping):
-        return None
-    count = next(
-        (page[k] for k in ("count", "acount", "all_count") if page.get(k) is not None), None
-    )
-    return (
-        int(count)
-        if isinstance(count, (int, float)) and not isinstance(count, bool) and count >= 0
-        else None
-    )
+    for key in ("cursor", "page"):
+        part = data.get(key)
+        if isinstance(part, Mapping):
+            for name in ("all_count", "count", "acount"):
+                if name in part:
+                    value = part[name]
+                    return value if type(value) is int and value >= 0 else None
+    return None
 
 
 def _reserve_state(item: Mapping[str, Any]) -> bool | None:
